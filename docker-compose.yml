@@ -1,0 +1,173 @@
+# =============================================================================
+# docker-compose.yml — LOCAL DEVELOPMENT
+# Starts: FastAPI app, Celery worker, Celery beat, PostgreSQL, Redis, RabbitMQ
+# Usage: docker compose up --build
+# =============================================================================
+
+name: hms-dev
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # FastAPI application
+  # ---------------------------------------------------------------------------
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: production
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      - PYTHONPATH=/app/src
+      - ENV=development
+    volumes:
+      # Hot-reload in dev: mount source directly
+      - ./src:/app/src:ro
+    command: >
+      uvicorn app.main:app
+      --host 0.0.0.0
+      --port 8000
+      --reload
+      --reload-dir /app/src
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - hms-network
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Celery worker — async tasks (SMS, lab events, pharmacy events)
+  # ---------------------------------------------------------------------------
+  celery-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.celery
+      target: celery-worker
+    env_file:
+      - .env
+    environment:
+      - PYTHONPATH=/app/src
+      - ENV=development
+      - CELERY_LOG_LEVEL=info
+      - CELERY_QUEUES=default,notifications,lab,pharmacy
+    volumes:
+      - ./src:/app/src:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - hms-network
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Celery beat — scheduled tasks (expiry alerts, analytics cache refresh)
+  # ---------------------------------------------------------------------------
+  celery-beat:
+    build:
+      context: .
+      dockerfile: Dockerfile.celery
+      target: celery-worker
+    env_file:
+      - .env
+    environment:
+      - PYTHONPATH=/app/src
+      - ENV=development
+    volumes:
+      - ./src:/app/src:ro
+    command: >
+      celery -A infrastructure.messaging.celery_app beat
+      --loglevel=info
+      --scheduler redbeat.RedBeatScheduler
+    depends_on:
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - hms-network
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # PostgreSQL 16 — primary data store
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-hms}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-hms_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-hms_dev}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-hms} -d ${POSTGRES_DB:-hms_dev}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - hms-network
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Redis 7 — cache (medicine autocomplete, queue state, analytics, sessions)
+  # ---------------------------------------------------------------------------
+  redis:
+    image: redis/redis-stack:7.4.0-v0
+    ports:
+      - "6379:6379"
+      - "8001:8001"   # RedisInsight UI at http://localhost:8001
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - hms-network
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # RabbitMQ 3 — message broker for Celery
+  # ---------------------------------------------------------------------------
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    ports:
+      - "5672:5672"
+      - "15672:15672"  # Management UI at http://localhost:15672 (guest/guest)
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-hms}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASS:-hms_dev_password}
+      RABBITMQ_DEFAULT_VHOST: ${RABBITMQ_VHOST:-hms}
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+    networks:
+      - hms-network
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  redis-data:
+  rabbitmq-data:
+
+networks:
+  hms-network:
+    driver: bridge

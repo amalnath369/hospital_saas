@@ -1,0 +1,73 @@
+# =============================================================================
+# docker-compose.prod.yml — PRODUCTION OVERRIDE
+# Uses: AWS ECR images, AWS RDS (PostgreSQL), AWS ElastiCache (Redis),
+#       Amazon MQ (RabbitMQ), AWS S3, AWS KMS
+#
+# Usage: docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+#
+# All secrets come from AWS Secrets Manager via environment injection in ECS.
+# This file is used for local smoke-testing of prod images only.
+# In production, ECS Fargate uses ecs-task-definition.json directly.
+# =============================================================================
+
+name: hms-prod
+
+services:
+
+  app:
+    # Pull pre-built image from ECR — no local build in prod
+    image: ${ECR_REGISTRY}/${ECR_REPO_APP}:${IMAGE_TAG:-latest}
+    build: !reset null
+    volumes: !reset []           # No source mounts in prod — image is immutable
+    command: >
+      uvicorn app.main:app
+      --host 0.0.0.0
+      --port 8000
+      --workers 4
+      --loop uvloop
+      --http httptools
+      --log-level warning
+    environment:
+      - ENV=production
+      - PYTHONPATH=/app/src
+    # Prod uses AWS managed services — remove local service dependencies
+    depends_on: !reset {}
+
+  celery-worker:
+    image: ${ECR_REGISTRY}/${ECR_REPO_CELERY}:${IMAGE_TAG:-latest}
+    build: !reset null
+    volumes: !reset []
+    environment:
+      - ENV=production
+      - PYTHONPATH=/app/src
+      - CELERY_LOG_LEVEL=warning
+      - CELERY_QUEUES=default,notifications,lab,pharmacy
+    depends_on: !reset {}
+
+  celery-beat:
+    image: ${ECR_REGISTRY}/${ECR_REPO_CELERY}:${IMAGE_TAG:-latest}
+    build: !reset null
+    volumes: !reset []
+    environment:
+      - ENV=production
+      - PYTHONPATH=/app/src
+    command: >
+      celery -A infrastructure.messaging.celery_app beat
+      --loglevel=warning
+      --scheduler redbeat.RedBeatScheduler
+    depends_on: !reset {}
+
+  # Prod uses AWS RDS — no local postgres container
+  postgres:
+    deploy:
+      replicas: 0
+
+  # Prod uses AWS ElastiCache — no local redis container
+  redis:
+    deploy:
+      replicas: 0
+
+  # Prod uses Amazon MQ — no local rabbitmq container
+  rabbitmq:
+    deploy:
+      replicas: 0

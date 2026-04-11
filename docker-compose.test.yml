@@ -1,0 +1,140 @@
+# =============================================================================
+# docker-compose.test.yml — CI TEST ENVIRONMENT
+# Real PostgreSQL + Redis + RabbitMQ — no mocks, no testcontainers overhead.
+# Each CI run gets a fresh database. Tests run against real infrastructure.
+#
+# Usage:
+#   docker compose -f docker-compose.test.yml up -d
+#   docker compose -f docker-compose.test.yml run --rm test-runner
+#   docker compose -f docker-compose.test.yml down -v
+#
+# In CI (GitHub Actions / GitLab CI):
+#   docker compose -f docker-compose.test.yml run --rm test-runner pytest
+# =============================================================================
+
+name: hms-test
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # Test runner — runs pytest against real services
+  # ---------------------------------------------------------------------------
+  test-runner:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: production
+    env_file:
+      - .env.example          # Use example values — no real secrets in CI
+    environment:
+      - PYTHONPATH=/app/src
+      - ENV=test
+      - DATABASE_URL=postgresql+asyncpg://hms_test:hms_test_password@postgres-test:5432/hms_test
+      - REDIS_URL=redis://redis-test:6379/0
+      - RABBITMQ_URL=amqp://hms_test:hms_test_password@rabbitmq-test:5672/hms_test
+      - JWT_PRIVATE_KEY_PATH=/app/src/tests/fixtures/test_rsa_private.pem
+      - JWT_PUBLIC_KEY_PATH=/app/src/tests/fixtures/test_rsa_public.pem
+      - AWS_ACCESS_KEY_ID=test
+      - AWS_SECRET_ACCESS_KEY=test
+      - AWS_S3_ENDPOINT_URL=http://localstack:4566
+      - ENCRYPTION_BACKEND=local
+    volumes:
+      - ./src:/app/src:ro
+      # Mount coverage output so CI can read it
+      - ./coverage:/app/coverage
+    command: >
+      pytest
+      --asyncio-mode=auto
+      --tb=short
+      -v
+      --cov=app
+      --cov=modules
+      --cov-report=xml:/app/coverage/coverage.xml
+      --cov-report=term-missing
+      -m "unit or integration or api"
+    depends_on:
+      postgres-test:
+        condition: service_healthy
+      redis-test:
+        condition: service_healthy
+      rabbitmq-test:
+        condition: service_healthy
+    networks:
+      - hms-test-network
+
+  # ---------------------------------------------------------------------------
+  # PostgreSQL 16 — isolated test database, fresh each CI run
+  # ---------------------------------------------------------------------------
+  postgres-test:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: hms_test
+      POSTGRES_PASSWORD: hms_test_password
+      POSTGRES_DB: hms_test
+    # tmpfs for speed — no persistence needed in CI
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hms_test -d hms_test"]
+      interval: 3s
+      timeout: 5s
+      retries: 15
+    networks:
+      - hms-test-network
+
+  # ---------------------------------------------------------------------------
+  # Redis 7 with RediSearch — test cache + search index
+  # ---------------------------------------------------------------------------
+  redis-test:
+    image: redis/redis-stack-server:7.4.0-v0
+    tmpfs:
+      - /data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 5s
+      retries: 10
+    networks:
+      - hms-test-network
+
+  # ---------------------------------------------------------------------------
+  # RabbitMQ 3 — test message broker
+  # ---------------------------------------------------------------------------
+  rabbitmq-test:
+    image: rabbitmq:3.13-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: hms_test
+      RABBITMQ_DEFAULT_PASS: hms_test_password
+      RABBITMQ_DEFAULT_VHOST: hms_test
+    tmpfs:
+      - /var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 10s
+      retries: 15
+    networks:
+      - hms-test-network
+
+  # ---------------------------------------------------------------------------
+  # LocalStack — mock AWS services (S3, KMS, SNS) for integration tests
+  # ---------------------------------------------------------------------------
+  localstack:
+    image: localstack/localstack:3.7
+    environment:
+      - SERVICES=s3,kms,sns,ses
+      - DEFAULT_REGION=ap-south-1
+      - EAGER_SERVICE_LOADING=1
+    tmpfs:
+      - /var/lib/localstack
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:4566/_localstack/health"]
+      interval: 5s
+      timeout: 10s
+      retries: 15
+    networks:
+      - hms-test-network
+
+networks:
+  hms-test-network:
+    driver: bridge
