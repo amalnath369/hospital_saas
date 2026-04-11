@@ -1,0 +1,93 @@
+# =============================================================================
+# .dockerignore — keeps the build context lean and secrets out of images
+# =============================================================================
+
+# Git
+.git
+.gitignore
+.gitattributes
+
+# Secrets — never bake these into images
+.env
+.env.*
+!.env.example
+
+# Python cache and build artifacts
+__pycache__
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg
+*.egg-info
+dist/
+build/
+.eggs/
+pip-wheel-metadata/
+
+# Virtual environments
+.venv
+venv
+env
+ENV
+
+# Test artifacts
+.pytest_cache
+.coverage
+coverage/
+coverage.xml
+htmlcov/
+.tox/
+nosetests.xml
+
+# Type checking
+.mypy_cache
+.dmypy.json
+.pytype/
+.pyre/
+
+# Linting
+.ruff_cache
+
+# IDE and OS files
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Docker files (not needed inside image)
+Dockerfile*
+docker-compose*.yml
+.dockerignore
+
+# Docs and planning
+*.md
+*.txt
+docs/
+new_tree.txt
+tree.txt
+
+# Deploy scripts and configs (not needed at runtime)
+deploy/
+Makefile
+
+# Alembic versions don't need to be excluded — app needs them at runtime
+# alembic/versions/ is intentionally included
+
+# Local dev scripts (seed scripts are run manually, not at container start)
+scripts/
+
+# Backups
+backups/
+
+# Node (frontend, if ever added)
+node_modules/
+.npm/
+dist/
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb

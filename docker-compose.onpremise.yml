@@ -1,0 +1,257 @@
+# =============================================================================
+# docker-compose.onpremise.yml — ON-PREMISE HOSPITAL DEPLOYMENT
+# Fully self-contained — zero AWS dependencies.
+# All data stays within the hospital building.
+# Nginx handles SSL termination and WebSocket upgrade.
+#
+# Usage:
+#   docker compose -f docker-compose.onpremise.yml up -d
+#
+# Initial setup:
+#   1. Copy .env.onpremise.example → .env and fill values
+#   2. Place SSL cert/key at ./deploy/nginx/certs/
+#   3. docker compose -f docker-compose.onpremise.yml run --rm app alembic upgrade head
+#   4. docker compose -f docker-compose.onpremise.yml run --rm app python scripts/seed_hospital.py
+# =============================================================================
+
+name: hms-onpremise
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # Nginx — SSL termination, reverse proxy, WebSocket upgrade, rate limiting
+  # ---------------------------------------------------------------------------
+  nginx:
+    image: nginx:1.27-alpine
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./deploy/nginx/certs:/etc/nginx/certs:ro
+      - nginx-logs:/var/log/nginx
+    depends_on:
+      - app
+    networks:
+      - hms-network
+    restart: always
+
+  # ---------------------------------------------------------------------------
+  # FastAPI application — production mode, 4 workers
+  # ---------------------------------------------------------------------------
+  app:
+    image: ${HMS_IMAGE:-hms-app:latest}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: production
+    env_file:
+      - .env
+    environment:
+      - PYTHONPATH=/app/src
+      - ENV=onpremise
+      # On-premise: use local MinIO instead of S3
+      - AWS_S3_ENDPOINT_URL=http://minio:9000
+      # On-premise: no KMS, use local key file
+      - ENCRYPTION_BACKEND=local
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - hms-network
+    restart: always
+
+  # ---------------------------------------------------------------------------
+  # Celery worker
+  # ---------------------------------------------------------------------------
+  celery-worker:
+    image: ${HMS_CELERY_IMAGE:-hms-celery:latest}
+    build:
+      context: .
+      dockerfile: Dockerfile.celery
+      target: celery-worker
+    env_file:
+      - .env
+    environment:
+      - PYTHONPATH=/app/src
+      - ENV=onpremise
+      - AWS_S3_ENDPOINT_URL=http://minio:9000
+      - ENCRYPTION_BACKEND=local
+      - CELERY_LOG_LEVEL=warning
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - hms-network
+    restart: always
+
+  # ---------------------------------------------------------------------------
+  # Celery beat — scheduled tasks
+  # ---------------------------------------------------------------------------
+  celery-beat:
+    image: ${HMS_CELERY_IMAGE:-hms-celery:latest}
+    build:
+      context: .
+      dockerfile: Dockerfile.celery
+      target: celery-worker
+    env_file:
+      - .env
+    environment:
+      - PYTHONPATH=/app/src
+      - ENV=onpremise
+      - AWS_S3_ENDPOINT_URL=http://minio:9000
+      - ENCRYPTION_BACKEND=local
+    command: >
+      celery -A infrastructure.messaging.celery_app beat
+      --loglevel=warning
+      --scheduler redbeat.RedBeatScheduler
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - hms-network
+    restart: always
+
+  # ---------------------------------------------------------------------------
+  # PostgreSQL 16 — primary data store (on-premise: data stays in hospital)
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-hms}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-hms}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-hms} -d ${POSTGRES_DB:-hms}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - hms-network
+    restart: always
+    # Expose only on localhost — never to external network
+    ports:
+      - "127.0.0.1:5432:5432"
+
+  # ---------------------------------------------------------------------------
+  # Redis 7 with RediSearch — cache + medicine autocomplete
+  # ---------------------------------------------------------------------------
+  redis:
+    image: redis/redis-stack-server:7.4.0-v0
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - hms-network
+    restart: always
+    # Not exposed outside — only accessible by app containers
+    expose:
+      - "6379"
+
+  # ---------------------------------------------------------------------------
+  # RabbitMQ 3 — message broker
+  # ---------------------------------------------------------------------------
+  rabbitmq:
+    image: rabbitmq:3.13-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-hms}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASS}
+      RABBITMQ_DEFAULT_VHOST: ${RABBITMQ_VHOST:-hms}
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+    networks:
+      - hms-network
+    restart: always
+    expose:
+      - "5672"
+
+  # ---------------------------------------------------------------------------
+  # MinIO — S3-compatible object storage for lab reports, ECG traces, documents
+  # Replaces AWS S3 for on-premise deployments
+  # ---------------------------------------------------------------------------
+  minio:
+    image: minio/minio:RELEASE.2024-09-13T20-26-02Z
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-hmsadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    volumes:
+      - minio-data:/data
+    ports:
+      - "127.0.0.1:9001:9001"   # Console — localhost only
+    expose:
+      - "9000"
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+    networks:
+      - hms-network
+    restart: always
+
+  # ---------------------------------------------------------------------------
+  # Backup sidecar — nightly pg_dump → compress → /backups volume
+  # Mount /backups to an external drive or NAS on the hospital server
+  # ---------------------------------------------------------------------------
+  backup:
+    image: postgres:16-alpine
+    entrypoint: /bin/sh
+    command: >
+      -c "while true; do
+        sleep 86400;
+        PGPASSWORD=$$POSTGRES_PASSWORD pg_dump -h postgres -U $$POSTGRES_USER $$POSTGRES_DB
+        | gzip > /backups/hms_$$(date +%Y%m%d_%H%M%S).sql.gz;
+        find /backups -name '*.sql.gz' -mtime +30 -delete;
+        echo 'Backup complete';
+      done"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-hms}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-hms}
+    volumes:
+      - backup-data:/backups
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - hms-network
+    restart: always
+
+volumes:
+  postgres-data:
+  redis-data:
+  rabbitmq-data:
+  minio-data:
+  nginx-logs:
+  backup-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      # Override this path to point to external drive: /mnt/external/hms-backups
+      device: ${BACKUP_PATH:-./backups}
+
+networks:
+  hms-network:
+    driver: bridge
+    internal: false

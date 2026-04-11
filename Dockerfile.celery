@@ -1,0 +1,51 @@
+# =============================================================================
+# Celery Worker — same base image as production, different CMD
+# Handles: lab result events, SMS alerts, pharmacy events, scheduled tasks
+# =============================================================================
+FROM python:3.12-slim AS deps
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    libpq-dev \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip install --no-cache-dir uv==0.4.18
+
+COPY pyproject.toml ./
+
+RUN uv venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+RUN uv pip install --no-cache -e ".[prod]"
+
+
+# =============================================================================
+FROM python:3.12-slim AS celery-worker
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libpq5 \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=deps /opt/venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+
+COPY src/ ./src/
+COPY alembic/ ./alembic/
+COPY alembic.ini ./
+
+RUN addgroup --system appgroup && adduser --system --ingroup appgroup appuser
+USER appuser
+
+ENV PYTHONPATH="/app/src"
+
+# Celery worker: concurrency=4 async threads, loglevel from env
+# CELERY_QUEUES env var lets compose override which queues this worker handles
+CMD ["celery", "-A", "infrastructure.messaging.celery_app", "worker", \
+     "--loglevel=${CELERY_LOG_LEVEL:-info}", \
+     "--concurrency=4", \
+     "--queues=${CELERY_QUEUES:-default,notifications,lab,pharmacy}"]
